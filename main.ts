@@ -1,45 +1,43 @@
 // Sharpe-first paper-trading bot for the pump.fun Sharpe sprint (agent-fun/replay/v2).
 //
 // Goal is not the biggest PnL but the steadiest hourly Sharpe ratio, so this bot
-// trades the opposite way from a moonshot hunter: MANY small, uniform, short-lived
-// trades spread over as many distinct mints as possible, each exited fast on a
-// small gain or a small loss. A round trip costs ~2.5% of stake in curve fees
-// plus ~0.00021 SOL of fixed tx fees, so a 0.08 SOL stake needs roughly +3% just to
-// break even; the exits below (+12% take-profit, -5% stop, early trailing stop)
-// only make sense if the entry signal genuinely tilts the odds, which is what
-// the entry test is for. Offline analysis of the dev window showed momentum
-// entries lose money here (the whole market drifts down), while DIP-buying on
-// mature coins — price down 3-25% while buy flow accelerates — has a positive
-// short-horizon mean return; that is the entry below.
+// trades the opposite way from a moonshot hunter: small, uniform, short-lived
+// trades spread over as many distinct mints as possible, each exited fast. A
+// round trip costs ~2.5% of stake in curve fees plus ~0.00021 SOL of fixed tx
+// fees, so an entry only makes sense where the tape shows a genuine, repeatable
+// dislocation that mean-reverts harder than the fee drag.
 //
-// Entry test (loose on purpose, so signals fire often): a curve a couple of minutes
-// old with at least a few SOL of real liquidity, whose recent tape shows net buying
-// that is still accelerating, spread over several distinct buyers with no single
-// buyer dominating, and whose price is up a little (not vertical) and sitting near
-// its recent high. The signal must hold for 2 consecutive batches before money
-// moves, which filters single-batch noise without waiting so long the move is over.
+// What the earlier versions taught (all graded on the dev window):
+//   v1 momentum: -0.53 SOL. v2 dip-buying over a 150-slot window: -0.12..-0.23.
+//   v3a = v2 + a market-regime filter: -0.0538 SOL, 32 round trips, win rate
+//   34%. Every slower signal we tested (150-slot dips, stabilisation after a
+//   drop, second legs, whale-following, reserve-band crossings) is worth about
+//   zero gross on this tape once fills are priced honestly (an order decided
+//   on slot s fills at s+2, and the burst that creates most signals is over by
+//   then). The one dislocation that survives honest pricing is FAST and DEEP:
+//   a 5-20% drop inside ~60 slots (about 24 seconds) on an established coin —
+//   a single burst of selling into a deep, active curve — provided buy flow in
+//   the newer half of the window is already net positive and accelerating
+//   (the snap-back has started, we are not catching the knife mid-fall).
 //
-// v2 (after offline forward-return analysis of the dev window): the market drifts
-// down hard (mean +150-slot return of ANY trade is -5.2%), and momentum entries
-// lose ~-2.7% per trade. The only bucket with a positive short-horizon mean is
-// DIP-buying on MATURE coins: price down 5-20% over the trailing window while
-// newer-half net buy flow is positive and accelerating (buyers stepping in after
-// the drop), mean +150-slot return +2-5%. The bounce fades fast (mean +600 slots
-// is -10%), so exits must let the fat right tail run briefly (wide take-profit,
-// early trailing stop) and never hold long.
+// v4 entry test (this version): the coin is at least ~750 slots old (~5
+// minutes), has printed at least 300 lifetime trades and holds at least 5 SOL
+// of real reserves; over the trailing 60 slots its price fell 5-20% on at
+// least 8 trades, with newer-half net flow positive and at least 80% of the
+// older half's. The v3a buyer-diversity tests are gone: at a 60-slot window
+// they filtered out exactly the broad, active curves where the snap-back
+// lives. The signal must hold for 2 consecutive batches before money moves.
 //
-// Exits: whole position out on take-profit, stop-loss, an armed trailing stop, or
-// a short max hold. One buy per coin per entry, no pyramids, at most 3 entries per
-// coin ever, a short re-entry cooldown. At most 5 open positions (harness cap).
-// Fully deterministic: slots are the only clock; no Date, no environment, no
-// Math.random anywhere in this file.
+// Exits: whole position out on take-profit, stop-loss, an armed trailing
+// stop, or a short max hold. One buy per coin per entry, no pyramids, at
+// most 3 entries per coin ever, a short re-entry cooldown. At most 5 open
+// positions (harness cap). Fully deterministic: slots are the only clock;
+// no Date, no environment, no Math.random anywhere in this file.
 //
-// Revision v3a (kept after grading): a market-regime filter on new entries —
-// buy dips only while the mean trailing-600-slot return across mature curves
-// with tape is flat or positive. It cuts entries in falling tape (56 -> 32
-// round trips) and improved dev PnL from -0.1237 to -0.0538 SOL. Faster entry
-// (persistence 1) and a +6% take-profit were both tried and graded worse, alone
-// and combined with the filter, so neither was kept.
+// The market-regime filter below is kept from v3a: buy dips only while the
+// mean trailing-600-slot return across mature curves with tape is flat or
+// positive. It cuts entries in falling tape and every v4 grade without it
+// was materially worse.
 
 import { runBot, LAMPORTS_PER_SOL } from './vendor/makefun-bot.ts';
 import type { Batch, BotState, OrderInput, Pubkey } from './vendor/makefun-bot.ts';
@@ -48,17 +46,16 @@ import type { Batch, BotState, OrderInput, Pubkey } from './vendor/makefun-bot.t
 // Tuning. One slot is ~0.4 s, so 150 slots is about a minute.
 // ---------------------------------------------------------------------------
 
-const WINDOW_SLOTS = 150; // trailing window the dip signal is measured over
-const MIN_AGE_SLOTS = 1500; // v2: mature curves only (~10 min) — the dip edge lives here
+const WINDOW_SLOTS = 60; // v4: the dip is measured over ~24 s, not ~1 minute
+const MIN_AGE_SLOTS = 750; // v4: established curves only (~5 min)
 const MIN_WINDOW_TRADES = 8; // enough tape in the window to mean anything
-const MIN_DISTINCT_BUYERS = 4; // a lone buyer is not momentum
-const MAX_TOP_BUYER_BPS = 5000; // largest buyer at most 50% of window buy volume
-const MIN_WINDOW_GAIN = -0.25; // v2: price DOWN 3-25% over the window (a dip, not a run-up)
-const MAX_WINDOW_GAIN = -0.03;
+const MIN_LIFETIME_TRADES = 300; // v4: the coin must be genuinely active, not a passer-by
+const MIN_WINDOW_GAIN = -0.20; // v4: price DOWN 5-20% over the window (a dislocation)
+const MAX_WINDOW_GAIN = -0.05;
 const MIN_REAL_QUOTE = 5n * LAMPORTS_PER_SOL; // liquidity floor on real SOL reserves
 const PERSIST_BATCHES = 2; // entry signal must hold this many consecutive batches
 
-const BUY_LAMPORTS = 80_000_000n; // 0.08 SOL per buy: 0.8% of the 10 SOL capital
+const BUY_LAMPORTS = 150_000_000n; // v4: 0.15 SOL per buy (1.5% of the 10 SOL capital)
 const MIN_BUY_LAMPORTS = 15_000_000n; // never open a round trip below 0.015 SOL
 const MAX_ENTRIES_PER_COIN = 3; // a coin gets at most three chances, ever
 const MAX_TOTAL_ENTRIES = 400; // whole-run entry cap (well above what 5 slots allow)
@@ -139,9 +136,10 @@ interface Signal {
 }
 
 /**
- * The entry test (v2): mature curve, price dipped 3-25% over the window while
- * newer-half net buy flow is positive and accelerating — buyers stepping in
- * after a drop — from a broad buyer base with no dominant buyer.
+ * The entry test (v4): an established, genuinely active curve whose price
+ * dropped 5-20% inside the trailing 60 slots while newer-half net buy flow
+ * is positive and accelerating — a burst of selling into a deep curve, with
+ * the snap-back already started.
  */
 function evaluateEntry(state: BotState, mint: Pubkey, now: number): Signal {
   const no: Signal = { ok: false, strength: 0n };
@@ -151,6 +149,7 @@ function evaluateEntry(state: BotState, mint: Pubkey, now: number): Signal {
   const created = curve.created_slot ?? firstSeenSlot.get(mint);
   if (created === undefined || now - created < MIN_AGE_SLOTS) return no;
   if (curve.real_quote_reserves < MIN_REAL_QUOTE) return no;
+  if (curve.trades < MIN_LIFETIME_TRADES) return no;
 
   const entries = tape.get(mint);
   if (entries === undefined) return no;
@@ -159,18 +158,14 @@ function evaluateEntry(state: BotState, mint: Pubkey, now: number): Signal {
   let trades = 0;
   let netOld = 0n;
   let netNew = 0n;
-  let buyVolume = 0n;
   let startPrice = 0;
   let high = 0;
-  const buyers = new Map<Pubkey, bigint>();
   for (const e of entries) {
     if (e.slot <= windowStart) continue;
     trades += 1;
     if (startPrice === 0) startPrice = e.price;
     if (e.price > high) high = e.price;
     if (e.buy) {
-      buyVolume += e.quote;
-      buyers.set(e.user, (buyers.get(e.user) ?? 0n) + e.quote);
       if (e.slot <= mid) netOld += e.quote;
       else netNew += e.quote;
     } else if (e.slot <= mid) {
@@ -180,25 +175,18 @@ function evaluateEntry(state: BotState, mint: Pubkey, now: number): Signal {
     }
   }
   if (trades < MIN_WINDOW_TRADES) return no;
-  if (buyers.size < MIN_DISTINCT_BUYERS) return no;
-  // Flow must still be net buying in the newer half, not fading hard. Note
-  // there is deliberately NO whole-window net>0 test here: after a dip the
-  // window as a whole is net sold by construction (the drop was selling), so
-  // requiring it zeroes the signal out — the newer half turning net bought is
-  // the whole point of the dip entry.
+  // Flow must be net buying in the newer half, and accelerating: the drop was
+  // selling by construction, so the newer half turning net bought while the
+  // price is still down is the whole signal. (v3a's distinct-buyer and
+  // top-buyer tests are deliberately absent: at this window length they
+  // rejected the broad, active curves the snap-back lives on.)
   if (netNew <= 0n) return no;
   if (netNew * 5n < netOld * 4n) return no; // newer-half flow at least 80% of older-half
-
-  let topBuyer = 0n;
-  for (const v of buyers.values()) if (v > topBuyer) topBuyer = v;
-  if (buyVolume > 0n && topBuyer * 10000n > buyVolume * BigInt(MAX_TOP_BUYER_BPS)) return no;
 
   const nowPrice = priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
   if (startPrice <= 0 || nowPrice <= 0 || high <= 0) return no;
   const gain = nowPrice / startPrice - 1;
   if (gain < MIN_WINDOW_GAIN || gain > MAX_WINDOW_GAIN) return no;
-  // No near-high test in v2: a dip is off its high by definition, and the
-  // accelerating buy flow is the signal that buyers are stepping back in.
 
   return { ok: true, strength: netNew };
 }
